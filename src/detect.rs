@@ -9,6 +9,8 @@
 //! It works on any desktop, needs no accessibility or window-manager access,
 //! and finds regions inside windows (toolbars, images, cards) as well.
 
+use std::cmp::Reverse;
+
 use crate::bitmap::{Bitmap, Rect};
 
 /// Summed per-channel difference at which two neighboring pixels count as
@@ -43,8 +45,8 @@ const SIDE_GAP_MAX: u32 = 12;
 /// steps from one region to the next meaningful.
 const MIN_GROWTH: f64 = 1.2;
 
-/// Regions whose sides all lie within this many pixels of each other are the
-/// same box seen twice (the outside and inside of its border).
+/// Sides within this many pixels of each other belong to the same line (the
+/// outside and inside of a border).
 const DUPLICATE_SLACK: i32 = 3;
 
 /// Where colors change in an image, stored as running totals so "how much of
@@ -203,46 +205,99 @@ impl EdgeMap {
             }
         }
 
-        let mut found = Vec::new();
-        let mut good_tops = Vec::with_capacity(tops.len());
-        let mut good_bottoms = Vec::with_capacity(bottoms.len());
-        for &left in &lefts {
-            for &right in &rights {
+        if tops.is_empty() || bottoms.is_empty() || lefts.is_empty() || rights.is_empty() {
+            return Vec::new();
+        }
+
+        // Every side that could be part of a rectangle, checked once: the
+        // number of pixels it lacks, or `NOT_A_SIDE`. Rectangles are then
+        // assembled from these tables without touching the image again.
+        let mut top_sides = vec![NOT_A_SIDE; tops.len() * SLOTS * SLOTS];
+        let mut bottom_sides = vec![NOT_A_SIDE; bottoms.len() * SLOTS * SLOTS];
+        for (l, &left) in lefts.iter().enumerate() {
+            for (r, &right) in rights.iter().enumerate() {
                 if right - left < MIN_SIDE {
                     continue;
                 }
-                good_tops.clear();
-                good_tops.extend(
-                    tops.iter()
-                        .copied()
-                        .filter(|&top| self.horizontal_side(top, left, right).is_some()),
-                );
-                if good_tops.is_empty() {
+                for (t, &top) in tops.iter().enumerate() {
+                    top_sides[slot(t, l, r)] = gaps(self.horizontal_side(top, left, right));
+                }
+                for (b, &bottom) in bottoms.iter().enumerate() {
+                    bottom_sides[slot(b, l, r)] = gaps(self.horizontal_side(bottom, left, right));
+                }
+            }
+        }
+        let mut left_sides = vec![NOT_A_SIDE; lefts.len() * SLOTS * SLOTS];
+        let mut right_sides = vec![NOT_A_SIDE; rights.len() * SLOTS * SLOTS];
+        for (t, &top) in tops.iter().enumerate() {
+            for (b, &bottom) in bottoms.iter().enumerate() {
+                if bottom - top < MIN_SIDE {
                     continue;
                 }
-                good_bottoms.clear();
-                good_bottoms.extend(
-                    bottoms
-                        .iter()
-                        .copied()
-                        .filter(|&bottom| self.horizontal_side(bottom, left, right).is_some()),
-                );
-                for &top in &good_tops {
-                    for &bottom in &good_bottoms {
-                        if bottom - top < MIN_SIDE {
-                            continue;
+                for (l, &left) in lefts.iter().enumerate() {
+                    left_sides[slot(l, t, b)] = gaps(self.vertical_side(left, top, bottom));
+                }
+                for (r, &right) in rights.iter().enumerate() {
+                    right_sides[slot(r, t, b)] = gaps(self.vertical_side(right, top, bottom));
+                }
+            }
+        }
+
+        // A box with a border is found several times: along the outside of
+        // the border, the inside, and every mix of the two. Sides that close
+        // together count as one, and of the rectangles sharing all four only
+        // the cleanest is kept (fewest gaps in the outline; the larger one on
+        // a tie, which keeps the border in the picture).
+        let (top_groups, bottom_groups) = (groups(&tops), groups(&bottoms));
+        let (left_groups, right_groups) = (groups(&lefts), groups(&rights));
+        let mut found = Vec::new();
+        for left_group in &left_groups {
+            for right_group in &right_groups {
+                for top_group in &top_groups {
+                    for bottom_group in &bottom_groups {
+                        let mut best: Option<(u32, Rect)> = None;
+                        for l in left_group.clone() {
+                            for r in right_group.clone() {
+                                for t in top_group.clone() {
+                                    let top = top_sides[slot(t, l, r)];
+                                    if top == NOT_A_SIDE {
+                                        continue;
+                                    }
+                                    for b in bottom_group.clone() {
+                                        let sides = [
+                                            top,
+                                            bottom_sides[slot(b, l, r)],
+                                            left_sides[slot(l, t, b)],
+                                            right_sides[slot(r, t, b)],
+                                        ];
+                                        if sides.contains(&NOT_A_SIDE) {
+                                            continue;
+                                        }
+                                        let missing = sides.iter().map(|&side| side as u32).sum();
+                                        let rect = Rect::new(
+                                            lefts[l],
+                                            tops[t],
+                                            rights[r] - lefts[l],
+                                            bottoms[b] - tops[t],
+                                        );
+                                        let better = best.is_none_or(|(least, kept)| {
+                                            (missing, Reverse(order(&rect)))
+                                                < (least, Reverse(order(&kept)))
+                                        });
+                                        if better {
+                                            best = Some((missing, rect));
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        if self.vertical_side(left, top, bottom).is_some()
-                            && self.vertical_side(right, top, bottom).is_some()
-                        {
-                            found.push(Rect::new(left, top, right - left, bottom - top));
-                        }
+                        found.extend(best.map(|(_, rect)| rect));
                     }
                 }
             }
         }
 
-        nesting_chain(self.merge_duplicates(found))
+        nesting_chain(found)
     }
 
     /// If the boundary above row `y` is an edge along `x0..x1`, returns how
@@ -264,59 +319,6 @@ impl EdgeMap {
         side_is_covered(covered, inner1 - inner0)
             .then(|| (y1 - y0) as u32 - self.vertical_count(x, y0, y1))
     }
-
-    /// Pixels along the outline of `rect` that are not on a color change.
-    fn outline_gaps(&self, rect: &Rect) -> u32 {
-        (rect.w as u32 - self.horizontal_count(rect.y, rect.x, rect.right()))
-            + (rect.w as u32 - self.horizontal_count(rect.bottom(), rect.x, rect.right()))
-            + (rect.h as u32 - self.vertical_count(rect.x, rect.y, rect.bottom()))
-            + (rect.h as u32 - self.vertical_count(rect.right(), rect.y, rect.bottom()))
-    }
-
-    /// A box with a border is found several times: along the outside of the
-    /// border, the inside, and every mix of the two. Collapses each such
-    /// cluster to its cleanest member (fewest gaps in the outline; the larger
-    /// one on a tie, which keeps the border in the picture). Returns the
-    /// survivors smallest first.
-    fn merge_duplicates(&self, mut rects: Vec<Rect>) -> Vec<Rect> {
-        rects.sort_by_key(|rect| (rect.area(), rect.x, rect.y));
-        rects.dedup();
-
-        // Union-find over "all four sides within DUPLICATE_SLACK".
-        let mut group: Vec<usize> = (0..rects.len()).collect();
-        fn root(group: &mut [usize], mut index: usize) -> usize {
-            while group[index] != index {
-                group[index] = group[group[index]];
-                index = group[index];
-            }
-            index
-        }
-        for a in 0..rects.len() {
-            for b in a + 1..rects.len() {
-                if is_duplicate(&rects[a], &rects[b]) {
-                    let (root_a, root_b) = (root(&mut group, a), root(&mut group, b));
-                    group[root_a] = root_b;
-                }
-            }
-        }
-
-        let mut best: Vec<Option<(u32, usize)>> = vec![None; rects.len()];
-        for index in 0..rects.len() {
-            let root = root(&mut group, index);
-            let gaps = self.outline_gaps(&rects[index]);
-            // Later entries are larger, so `<=` prefers the larger on a tie.
-            if best[root].is_none_or(|(best_gaps, _)| gaps <= best_gaps) {
-                best[root] = Some((gaps, index));
-            }
-        }
-        let mut merged: Vec<Rect> = best
-            .into_iter()
-            .flatten()
-            .map(|(_, index)| rects[index])
-            .collect();
-        merged.sort_by_key(|rect| (rect.area(), rect.x, rect.y));
-        merged
-    }
 }
 
 /// The span of `2 * PROBE_REACH + 1` positions centered on `center`, shifted
@@ -337,29 +339,90 @@ fn side_is_covered(covered: u32, length: i32) -> bool {
     covered + allowed_gap >= length
 }
 
-/// Reduces overlapping candidates (smallest first) to a chain in which every
+/// Reduces overlapping candidates to a chain, smallest first, in which every
 /// region contains the previous one and is noticeably larger.
-fn nesting_chain(sorted: Vec<Rect>) -> Vec<Rect> {
+fn nesting_chain(rects: Vec<Rect>) -> Vec<Rect> {
+    // A dense grid yields hundreds of thousands of candidates, too many to
+    // sort on every mouse move. Instead they are dealt into classes of
+    // similar area, eight per doubling. Within a class no region is
+    // `MIN_GROWTH` larger than another, so each class adds at most one link
+    // and needs looking through only once.
+    const CLASSES: usize = 64 * 8;
+    const _: () = assert!(MIN_GROWTH > 9.0 / 8.0);
+    fn class(rect: &Rect) -> usize {
+        let area = rect.area().max(8) as u64;
+        let doubling = 63 - area.leading_zeros();
+        let eighth = (area >> (doubling - 3)) & 7;
+        (doubling as usize) * 8 + eighth as usize
+    }
+
+    let mut ends = [0usize; CLASSES + 1];
+    for rect in &rects {
+        ends[class(rect) + 1] += 1;
+    }
+    for class in 0..CLASSES {
+        ends[class + 1] += ends[class];
+    }
+    let mut starts = ends;
+    let mut by_class = rects.clone();
+    for rect in &rects {
+        let start = &mut starts[class(rect)];
+        by_class[*start] = *rect;
+        *start += 1;
+    }
+
     let mut chain: Vec<Rect> = Vec::new();
-    for rect in sorted {
-        match chain.last() {
-            None => chain.push(rect),
+    for class in 0..CLASSES {
+        let members = &by_class[ends[class]..ends[class + 1]];
+        let next = match chain.last() {
+            None => members.iter().min_by_key(|rect| order(rect)),
             Some(last) => {
-                if rect.contains_rect(last) && rect.area() as f64 >= last.area() as f64 * MIN_GROWTH
-                {
-                    chain.push(rect);
-                }
+                let least = last.area() as f64 * MIN_GROWTH;
+                members
+                    .iter()
+                    .filter(|rect| rect.contains_rect(last) && rect.area() as f64 >= least)
+                    .min_by_key(|rect| order(rect))
             }
-        }
+        };
+        chain.extend(next.copied());
     }
     chain
 }
 
-fn is_duplicate(a: &Rect, b: &Rect) -> bool {
-    (a.x - b.x).abs() <= DUPLICATE_SLACK
-        && (a.y - b.y).abs() <= DUPLICATE_SLACK
-        && (a.right() - b.right()).abs() <= DUPLICATE_SLACK
-        && (a.bottom() - b.bottom()).abs() <= DUPLICATE_SLACK
+/// Slots per candidate list in the side tables.
+const SLOTS: usize = MAX_CANDIDATES;
+
+/// Marks a side that is not an edge in the side tables.
+const NOT_A_SIDE: u16 = u16::MAX;
+
+fn slot(a: usize, b: usize, c: usize) -> usize {
+    (a * SLOTS + b) * SLOTS + c
+}
+
+fn gaps(side: Option<u32>) -> u16 {
+    match side {
+        Some(missing) => missing.min(NOT_A_SIDE as u32 - 1) as u16,
+        None => NOT_A_SIDE,
+    }
+}
+
+/// Splits candidate sides (in order of distance) into runs lying within
+/// `DUPLICATE_SLACK` of their neighbor: the two edges of one border line.
+fn groups(sides: &[i32]) -> Vec<std::ops::Range<usize>> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    for index in 1..=sides.len() {
+        if index == sides.len() || (sides[index] - sides[index - 1]).abs() > DUPLICATE_SLACK {
+            groups.push(start..index);
+            start = index;
+        }
+    }
+    groups
+}
+
+/// Sort key that puts smaller regions first.
+fn order(rect: &Rect) -> (i64, i32, i32) {
+    (rect.area(), rect.x, rect.y)
 }
 
 #[cfg(test)]
@@ -539,6 +602,91 @@ mod tests {
             assert!(pair[1].area() as f64 >= pair[0].area() as f64 * 1.2);
         }
         assert_eq!(found.last(), Some(&image.bounds()));
+    }
+
+    #[test]
+    fn the_chain_matches_a_plain_sorted_pass() {
+        // What `nesting_chain` computes, written the obvious way.
+        fn reference(mut rects: Vec<Rect>) -> Vec<Rect> {
+            rects.sort_by_key(order);
+            let mut chain: Vec<Rect> = Vec::new();
+            for rect in rects {
+                let follows = chain.last().is_none_or(|last| {
+                    rect.contains_rect(last)
+                        && rect.area() as f64 >= last.area() as f64 * MIN_GROWTH
+                });
+                if follows {
+                    chain.push(rect);
+                }
+            }
+            chain
+        }
+
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = |below: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as i32
+        };
+        for round in 0..200 {
+            // Rectangles around one point, as the search produces them.
+            let count = 1 + random(if round % 4 == 0 { 400 } else { 12 });
+            let rects: Vec<Rect> = (0..count)
+                .map(|_| {
+                    let (left, top) = (500 - random(60) * 7, 400 - random(60) * 5);
+                    let (right, bottom) = (510 + random(60) * 7, 410 + random(60) * 5);
+                    Rect::new(left, top, right - left, bottom - top)
+                })
+                .collect();
+            assert_eq!(
+                nesting_chain(rects.clone()),
+                reference(rects),
+                "round {round}"
+            );
+        }
+        assert_eq!(nesting_chain(Vec::new()), Vec::new());
+    }
+
+    #[test]
+    fn dense_grids_are_searched_quickly() {
+        // Spreadsheets and tables: every pair of lines in each direction
+        // forms a rectangle, hundreds of thousands in reach of the cursor.
+        // The picker runs this search on every mouse move.
+        let lined = {
+            let mut image = Bitmap::filled(1200, 900, BORDER);
+            for row in 0..45 {
+                for column in 0..60 {
+                    image.fill_rect(Rect::new(column * 20, row * 20, 19, 19), PANEL);
+                }
+            }
+            image
+        };
+        let checkered = {
+            let mut image = Bitmap::filled(1200, 900, PANEL);
+            for row in 0..45 {
+                for column in 0..60 {
+                    if (row + column) % 2 == 0 {
+                        image.fill_rect(Rect::new(column * 20, row * 20, 20, 20), ACCENT);
+                    }
+                }
+            }
+            image
+        };
+        for (image, cell) in [
+            (lined, Rect::new(600, 440, 19, 19)),
+            (checkered, Rect::new(600, 440, 20, 20)),
+        ] {
+            let map = EdgeMap::build(&image);
+            let start = std::time::Instant::now();
+            let found = map.regions_at(610, 450, map.bounds());
+            let took = start.elapsed();
+            assert_eq!(found.first(), Some(&cell));
+            assert!(found.len() > 5, "{found:?}");
+            // Generous for a slow machine; the search this replaced took
+            // minutes here.
+            assert!(took.as_millis() < 500, "took {took:?}");
+        }
     }
 
     #[test]

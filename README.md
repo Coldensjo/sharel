@@ -99,6 +99,7 @@ can be bound to keys or buttons anywhere.
 compositor (`kwin_wayland --virtual`) rather than the real desktop:
 `fakeinput` injects pointer and keyboard input, `shot` saves what the
 nested screen shows, and `regions` prints what the region detector finds in
-an image.
+an image. `profile` times the screen grab and the region search on the
+current desktop.
 
 Created in [T3 Code](https://t3.codes).
